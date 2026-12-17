@@ -1,0 +1,16 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: novacart-checkout-redis-pool
+  service: novacart-checkout
+  deploy-ref: deploy-440-stable
+data:
+  redis:
+    max_connections: 200
+    retry_backoff_ms: 50
+    backoff_jitter_max_ms: 1200
+    socket_timeout_ms: 2000
+  hpa:
+    stabilization_window_seconds: 300
+    min_replicas: 4
+    max_replicas: 12

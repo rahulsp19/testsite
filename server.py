@@ -11,8 +11,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sqlite3
 import threading
+import urllib.request
 import uuid
 from collections import deque
 from contextlib import contextmanager
@@ -22,7 +24,7 @@ from typing import Any, Iterator
 
 import uvicorn
 import yaml
-from fastapi import FastAPI, HTTPException, Response
+from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
@@ -668,8 +670,47 @@ async def get_logs() -> list[dict[str, Any]]:
     return list(telemetry.logs)
 
 
+def _resolve_self_live_url(request: Request) -> str:
+    env_url = os.environ.get("PUBLIC_LIVE_URL", "").strip().rstrip("/")
+    if env_url:
+        return env_url
+    host = request.headers.get("x-forwarded-host") or request.headers.get("host") or str(request.url.netloc)
+    proto = request.headers.get("x-forwarded-proto") or request.url.scheme or "http"
+    if "onrender.com" in host:
+        proto = "https"
+    return f"{proto}://{host}".rstrip("/")
+
+
+def _resolve_recallops_url(request: Request) -> str:
+    env_url = os.environ.get("RECALLOPS_WEBHOOK_URL", "").strip().rstrip("/")
+    if env_url:
+        return env_url
+    host = request.headers.get("host") or ""
+    if os.environ.get("RENDER") or "onrender.com" in host:
+        return "https://recallops-api-5j3k.onrender.com"
+    return "http://127.0.0.1:8000"
+
+
+def _post_recallops_live_alert_sync(recallops_url: str, body: dict[str, Any]) -> None:
+    try:
+        req = urllib.request.Request(
+            f"{recallops_url}/api/targets/live-alert",
+            data=json.dumps(body).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=4.0):
+            pass
+    except Exception:
+        pass
+
+
 @app.post("/api/checkout")
-async def checkout(response: Response, payload: CheckoutRequest | None = None) -> dict[str, Any]:
+async def checkout(
+    request: Request,
+    response: Response,
+    payload: CheckoutRequest | None = None,
+) -> dict[str, Any]:
     """Process customer checkout — saturates Redis pool automatically if unpatched (max_connections=50)."""
     cart = _cart_snapshot()
     if not cart["items"]:
@@ -688,12 +729,24 @@ async def checkout(response: Response, payload: CheckoutRequest | None = None) -
         telemetry.pool_saturated = True
         telemetry.http_504_count += 18
         telemetry.recent_latencies.append(1540)
-        telemetry.record_log(
-            "FATAL",
-            504,
-            "POST /api/checkout -> 504 Gateway Timeout (RedisPoolExhausted: 50/50 inventory lock sockets busy; retry backoff=0ms)",
-            error_signature="Envoy 504 Gateway Timeout · RedisPoolExhausted",
-        )
+        msg = "POST /api/checkout -> 504 Gateway Timeout (RedisPoolExhausted: 50/50 inventory lock sockets busy; retry backoff=0ms)"
+        sig = "Envoy 504 Gateway Timeout · RedisPoolExhausted"
+        telemetry.record_log("FATAL", 504, msg, error_signature=sig)
+
+        alert_payload = {
+            "serviceName": "novacart-checkout",
+            "liveUrl": _resolve_self_live_url(request),
+            "repoUrl": "https://github.com/rahulsp19/testsite",
+            "statusCode": 504,
+            "errorSignature": sig,
+            "message": msg,
+            "redisActiveConnections": int(cfg["max_connections"]),
+            "redisMaxConnections": int(cfg["max_connections"]),
+            "deployRef": "deploy-441",
+        }
+        recallops_url = _resolve_recallops_url(request)
+        asyncio.create_task(asyncio.to_thread(_post_recallops_live_alert_sync, recallops_url, alert_payload))
+
         response.status_code = 504
         return {
             "ok": False,

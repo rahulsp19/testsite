@@ -27,9 +27,13 @@ import yaml
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 BASE_DIR = Path(__file__).resolve().parent
+STATIC_DIR = BASE_DIR / "static"
+STATIC_DIR.mkdir(parents=True, exist_ok=True)
+(STATIC_DIR / "products").mkdir(parents=True, exist_ok=True)
 CONFIG_FILE = BASE_DIR / "config" / "redis-pool.yaml"
 DB_FILE = BASE_DIR / "novacart.db"
 _DB_LOCK = threading.Lock()
@@ -223,6 +227,7 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 
 class AddCartRequest(BaseModel):
@@ -291,26 +296,59 @@ STOREFRONT_HTML = """<!doctype html>
       border: 1px solid rgba(255,255,255,0.09);
       display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 18px;
     }
+    .trust-strip {
+      margin-top: 16px; display: grid; gap: 10px; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+    }
+    .trust-pill {
+      display: flex; align-items: center; gap: 10px; padding: 10px 14px;
+      border-radius: 10px; background: #10121B; border: 1px solid rgba(255,255,255,0.07);
+      font-size: 12px; color: #CBD5E1;
+    }
+    .toolbar {
+      margin-top: 22px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px;
+    }
+    .search-input {
+      min-width: 240px; flex: 1; max-width: 340px; padding: 9px 12px; border-radius: 8px;
+      border: 1px solid rgba(255,255,255,0.1); background: #12141E; color: #F4F5F8;
+      font-size: 13px; font-family: inherit;
+    }
+    .search-input:focus { outline: none; border-color: rgba(99,102,241,0.6); }
+    .sort-select {
+      padding: 8px 12px; border-radius: 8px; border: 1px solid rgba(255,255,255,0.1);
+      background: #12141E; color: #CBD5E1; font-size: 12.5px; font-family: inherit;
+    }
     .hero-tag {
       display: inline-block; font-size: 11px; font-weight: 600; letter-spacing: 0.06em;
       text-transform: uppercase; color: #A5B4FC; background: rgba(99,102,241,0.14);
       border: 1px solid rgba(99,102,241,0.35); border-radius: 999px; padding: 4px 10px;
     }
     .grid {
-      margin-top: 24px; display: grid; gap: 16px;
-      grid-template-columns: repeat(auto-fill, minmax(310px, 1fr));
+      margin-top: 18px; display: grid; gap: 18px;
+      grid-template-columns: repeat(auto-fill, minmax(315px, 1fr));
     }
     .card {
       background: #12141E; border: 1px solid rgba(255,255,255,0.08);
-      border-radius: 12px; padding: 18px; display: flex; flex-direction: column; justify-content: space-between;
-      transition: border-color 150ms;
+      border-radius: 12px; padding: 16px; display: flex; flex-direction: column; justify-content: space-between;
+      transition: border-color 150ms, transform 150ms;
     }
-    .card:hover { border-color: rgba(255,255,255,0.18); }
+    .card:hover { border-color: rgba(255,255,255,0.2); transform: translateY(-2px); }
     .art {
-      height: 118px; border-radius: 9px; margin-bottom: 14px;
-      display: flex; align-items: center; justify-content: center;
-      border: 1px solid rgba(255,255,255,0.06); background: #0C0E16;
-      font-family: 'JetBrains Mono', monospace; font-size: 13px; letter-spacing: 0.04em;
+      position: relative; height: 204px; border-radius: 9px; margin-bottom: 14px;
+      overflow: hidden; border: 1px solid rgba(255,255,255,0.07); background: #0E1017;
+    }
+    .art img {
+      width: 100%; height: 100%; object-fit: cover; display: block;
+      transition: transform 280ms ease;
+    }
+    .card:hover .art img { transform: scale(1.04); }
+    .art-overlay {
+      position: absolute; top: 10px; left: 10px; right: 10px;
+      display: flex; justify-content: space-between; align-items: center; pointer-events: none;
+    }
+    .pill-tag {
+      padding: 3px 8px; border-radius: 999px; font-size: 10.5px; font-weight: 600;
+      letter-spacing: 0.05em; backdrop-filter: blur(8px);
+      background: rgba(9,10,15,0.72); border: 1px solid rgba(255,255,255,0.12);
     }
     .add-btn {
       width: 100%; cursor: pointer; margin-top: 14px; padding: 9px 12px;
@@ -383,6 +421,22 @@ STOREFRONT_HTML = """<!doctype html>
       </div>
     </section>
 
+    <section class="trust-strip">
+      <div class="trust-pill"><span style="color:#10B981;">✓</span><span><strong>Free Express Shipping</strong> · Dispatches in 2 hrs</span></div>
+      <div class="trust-pill"><span style="color:#A5B4FC;">★</span><span><strong>4.9 / 5 Studio Rating</strong> · 2,400+ Creator Reviews</span></div>
+      <div class="trust-pill"><span style="color:#38BDF8;">↺</span><span><strong>30-Day Trial</strong> · 2-Year CNC Hardware Warranty</span></div>
+    </section>
+
+    <div class="toolbar">
+      <input id="searchInput" class="search-input" type="search" placeholder="Search keyboards, DACs, docks..." oninput="renderProducts()" />
+      <select id="sortSelect" class="sort-select" onchange="renderProducts()">
+        <option value="featured">Sort: Featured</option>
+        <option value="price-asc">Price: Low to High</option>
+        <option value="price-desc">Price: High to Low</option>
+        <option value="rating">Top Rated</option>
+      </select>
+    </div>
+
     <div class="grid" id="productGrid"></div>
 
     <section class="orders-section">
@@ -445,12 +499,29 @@ STOREFRONT_HTML = """<!doctype html>
     }
 
     function renderProducts() {
-      const list = currentCat === 'All' ? allProducts : allProducts.filter(p => p.category === currentCat);
+      const q = (document.getElementById('searchInput')?.value || '').trim().toLowerCase();
+      const sort = document.getElementById('sortSelect')?.value || 'featured';
+      let list = currentCat === 'All' ? [...allProducts] : allProducts.filter(p => p.category === currentCat);
+      if (q) {
+        list = list.filter(p =>
+          p.name.toLowerCase().includes(q) ||
+          p.description.toLowerCase().includes(q) ||
+          p.category.toLowerCase().includes(q)
+        );
+      }
+      if (sort === 'price-asc') list.sort((a, b) => a.price - b.price);
+      else if (sort === 'price-desc') list.sort((a, b) => b.price - a.price);
+      else if (sort === 'rating') list.sort((a, b) => b.rating - a.rating);
+
       document.getElementById('productGrid').innerHTML = list.map(p => `
         <article class="card">
           <div>
-            <div class="art" style="color:${p.accent};">
-              <span>${p.category.toUpperCase()} · ★ ${p.rating}</span>
+            <div class="art">
+              <img src="/static/products/${p.id}.jpg" alt="${p.name}" loading="lazy" />
+              <div class="art-overlay">
+                <span class="pill-tag mono" style="color:${p.accent};">${p.category.toUpperCase()}</span>
+                <span class="pill-tag mono" style="color:#FDE68A;">★ ${p.rating.toFixed(1)}</span>
+              </div>
             </div>
             <div style="display:flex;justify-content:space-between;align-items:baseline;gap:8px;">
               <h3 style="margin:0;font-size:15.5px;">${p.name}</h3>
@@ -459,11 +530,14 @@ STOREFRONT_HTML = """<!doctype html>
             <p style="margin:8px 0 0;font-size:12.5px;line-height:1.5;color:#9CA3B8;">${p.description}</p>
           </div>
           <div>
-            <div style="margin-top:10px;font-size:11.5px;color:#6EE7B7;" class="mono">${p.stock} in stock · Express Ready</div>
+            <div style="margin-top:10px;display:flex;justify-content:space-between;align-items:center;font-size:11.5px;">
+              <span style="color:#6EE7B7;" class="mono">${p.stock} in stock · Express Ready</span>
+              <span style="color:#8A94A6;">Free Shipping</span>
+            </div>
             <button class="add-btn" onclick="addToCart('${p.id}')">Add to Bag</button>
           </div>
         </article>
-      `).join('');
+      `).join('') || '<div style="grid-column:1/-1;text-align:center;padding:42px;color:#8A94A6;border:1px dashed rgba(255,255,255,0.1);border-radius:12px;">No hardware items match your filter.</div>';
     }
 
     function renderCart() {
@@ -475,12 +549,15 @@ STOREFRONT_HTML = """<!doctype html>
         return;
       }
       box.innerHTML = cartState.items.map(i => `
-        <div style="display:flex;justify-content:space-between;align-items:center;padding:10px 0;border-bottom:1px solid rgba(255,255,255,0.06);">
-          <div>
-            <div style="font-size:13.5px;font-weight:500;">${i.name}</div>
-            <div class="mono" style="font-size:11.5px;color:#8A94A6;">Qty ${i.quantity} × $${i.price.toFixed(2)}</div>
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;padding:10px 0;border-bottom:1px solid rgba(255,255,255,0.06);">
+          <div style="display:flex;align-items:center;gap:10px;min-width:0;">
+            <img src="/static/products/${i.product_id}.jpg" alt="${i.name}" style="width:44px;height:44px;border-radius:6px;object-fit:cover;border:1px solid rgba(255,255,255,0.08);background:#0E1017;flex-shrink:0;" />
+            <div style="min-width:0;">
+              <div style="font-size:13.5px;font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${i.name}</div>
+              <div class="mono" style="font-size:11.5px;color:#8A94A6;">Qty ${i.quantity} × $${i.price.toFixed(2)}</div>
+            </div>
           </div>
-          <button onclick="removeItem('${i.product_id}')" style="cursor:pointer;background:none;border:none;color:#9CA3B8;font-size:12px;">Remove</button>
+          <button onclick="removeItem('${i.product_id}')" style="cursor:pointer;background:none;border:none;color:#9CA3B8;font-size:12px;flex-shrink:0;">Remove</button>
         </div>
       `).join('');
       document.getElementById('cartTotal').textContent = '$' + cartState.subtotal.toFixed(2);

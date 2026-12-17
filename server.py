@@ -1,44 +1,36 @@
-"""Standalone NovaCart Storefront & Checkout Test Website (port 9001).
+"""NovaCart Storefront — Real E-Commerce FastAPI + SQLite Application.
 
-Runs independently from RecallOps in the separate `test/` repository folder.
-Dynamically reads `config/redis-pool.yaml` on every request so RecallOps repo
-patches immediately restore HTTP 200 health and p95 latency live.
+Clean storefront UI (products, cart, promo codes, real SQLite orders) backed by
+`config/redis-pool.yaml` connection pool limits. When `redis.max_connections <= 50`
+and `retry_backoff_ms == 0`, concurrent checkout reservation locks exhaust the
+Redis connection pool naturally on checkout, producing HTTP 504s monitored by
+RecallOps until RecallOps applies the `max_connections: 200` + jitter patch.
 """
 
 from __future__ import annotations
 
 import asyncio
+import json
+import sqlite3
+import threading
+import uuid
 from collections import deque
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 import uvicorn
 import yaml
-from fastapi import FastAPI, Response
+from fastapi import FastAPI, HTTPException, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse
+from pydantic import BaseModel
 
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_FILE = BASE_DIR / "config" / "redis-pool.yaml"
-
-HEALTHY_CONFIG_YAML = """apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: novacart-checkout-redis-pool
-  service: novacart-checkout
-  deploy-ref: deploy-440-stable
-data:
-  redis:
-    max_connections: 200
-    retry_backoff_ms: 50
-    backoff_jitter_max_ms: 1200
-    socket_timeout_ms: 2000
-  hpa:
-    stabilization_window_seconds: 300
-    min_replicas: 4
-    max_replicas: 12
-"""
+DB_FILE = BASE_DIR / "novacart.db"
+_DB_LOCK = threading.Lock()
 
 DRIFTED_CONFIG_YAML = """apiVersion: v1
 kind: ConfigMap
@@ -58,32 +50,109 @@ data:
     max_replicas: 12
 """
 
+HEALTHY_CONFIG_YAML = """apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: novacart-checkout-redis-pool
+  service: novacart-checkout
+  deploy-ref: deploy-441-patched
+data:
+  redis:
+    max_connections: 200
+    retry_backoff_ms: 50
+    backoff_jitter_max_ms: 1200
+    socket_timeout_ms: 2000
+  hpa:
+    stabilization_window_seconds: 300
+    min_replicas: 4
+    max_replicas: 12
+"""
+
+SEED_PRODUCTS = [
+    ("prod-kb-q1", "Keychron Q1 Pro CNC", "Keyboards", 199.0, 4.9, 18, "Wireless QMK/VIA custom aluminum mechanical keyboard.", "#6366F1"),
+    ("prod-hp-xm5", "Studio ANC Headphones", "Audio", 349.0, 4.8, 12, "Lossless spatial audio with 40-hour battery and dual-mic ANC.", "#EC4899"),
+    ("prod-dock-ts4", "Thunderbolt 4 Pro Dock", "Workspace", 379.0, 4.9, 9, "18-port 98W power delivery aluminum workstation hub.", "#10B981"),
+    ("prod-mouse-mx", "Ergo Master 3S Mouse", "Workspace", 99.0, 4.7, 34, "8K DPI darkfield sensor with electromagnetic MagSpeed wheel.", "#F59E0B"),
+    ("prod-dac-m2", "Reference USB-C DAC Amp", "Audio", 149.0, 4.8, 15, "Balanced 32-bit desktop headphone amplifier for studio monitors.", "#06B6D4"),
+    ("prod-ssd-t9", "NVMe Pro 2TB Portable SSD", "Workspace", 189.0, 4.9, 22, "2,000 MB/s rugged USB 3.2 Gen 2x2 creator flash drive.", "#8B5CF6"),
+]
+
+
+@contextmanager
+def get_conn() -> Iterator[sqlite3.Connection]:
+    with _DB_LOCK:
+        conn = sqlite3.connect(str(DB_FILE), check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        try:
+            yield conn
+            conn.commit()
+        finally:
+            conn.close()
+
+
+def init_db() -> None:
+    with get_conn() as conn:
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS products (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                category TEXT NOT NULL,
+                price REAL NOT NULL,
+                rating REAL NOT NULL,
+                stock INTEGER NOT NULL,
+                description TEXT NOT NULL,
+                accent TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS cart_items (
+                product_id TEXT PRIMARY KEY,
+                quantity INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS orders (
+                id TEXT PRIMARY KEY,
+                items_json TEXT NOT NULL,
+                subtotal REAL NOT NULL,
+                discount REAL NOT NULL,
+                total REAL NOT NULL,
+                status TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            """
+        )
+        cnt = conn.execute("SELECT COUNT(*) FROM products").fetchone()[0]
+        if cnt == 0:
+            conn.executemany(
+                "INSERT INTO products (id, name, category, price, rating, stock, description, accent) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                SEED_PRODUCTS,
+            )
+
 
 def _read_pool_config() -> dict[str, Any]:
     if not CONFIG_FILE.exists():
         CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
-        CONFIG_FILE.write_text(HEALTHY_CONFIG_YAML, encoding="utf-8")
+        CONFIG_FILE.write_text(DRIFTED_CONFIG_YAML, encoding="utf-8")
     parsed = yaml.safe_load(CONFIG_FILE.read_text(encoding="utf-8")) or {}
     meta = parsed.get("metadata", {})
     data = parsed.get("data", {})
     redis_cfg = data.get("redis", {})
     hpa_cfg = data.get("hpa", {})
     return {
-        "deploy_ref": str(meta.get("deploy-ref", "deploy-440")),
-        "max_connections": int(redis_cfg.get("max_connections", 200)),
-        "retry_backoff_ms": int(redis_cfg.get("retry_backoff_ms", 50)),
-        "backoff_jitter_max_ms": int(redis_cfg.get("backoff_jitter_max_ms", 1200)),
-        "stabilization_window_seconds": int(hpa_cfg.get("stabilization_window_seconds", 300)),
+        "deploy_ref": str(meta.get("deploy-ref", "deploy-441")),
+        "max_connections": int(redis_cfg.get("max_connections", 50)),
+        "retry_backoff_ms": int(redis_cfg.get("retry_backoff_ms", 0)),
+        "backoff_jitter_max_ms": int(redis_cfg.get("backoff_jitter_max_ms", 0)),
+        "stabilization_window_seconds": int(hpa_cfg.get("stabilization_window_seconds", 30)),
     }
 
 
-class TestAppTelemetry:
+class StoreTelemetry:
     def __init__(self) -> None:
-        self.http_200_count: int = 128
+        self.http_200_count: int = 84
         self.http_504_count: int = 0
-        self.recent_latencies: deque[int] = deque([24, 29, 31, 26, 28, 34, 27, 25], maxlen=30)
+        self.pool_saturated: bool = False
+        self.recent_latencies: deque[int] = deque([21, 24, 28, 22, 26, 25, 29], maxlen=30)
         self.logs: deque[dict[str, Any]] = deque(maxlen=60)
-        self.record_log("INFO", 200, "NovaCart storefront booted cleanly (redis.max_connections=200)")
+        self.record_log("INFO", 200, "NovaCart storefront online; catalog and session cache ready")
 
     def record_log(
         self,
@@ -95,7 +164,7 @@ class TestAppTelemetry:
         ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
         self.logs.appendleft(
             {
-                "id": f"test-log-{len(self.logs) + int(datetime.now().timestamp() * 100) % 10000}",
+                "id": f"nc-{uuid.uuid4().hex[:8]}",
                 "timestamp": ts,
                 "service": "novacart-checkout",
                 "level": level,
@@ -107,40 +176,45 @@ class TestAppTelemetry:
 
     def current_metrics(self) -> dict[str, Any]:
         cfg = _read_pool_config()
-        is_drifted = cfg["max_connections"] <= 50 or cfg["stabilization_window_seconds"] < 120
+        is_patched = cfg["max_connections"] > 50 and cfg["stabilization_window_seconds"] >= 120
+        if is_patched:
+            self.pool_saturated = False
+
+        degraded = self.pool_saturated and not is_patched
         total = max(1, self.http_200_count + self.http_504_count)
-        error_rate = round((self.http_504_count / total) * 100.0, 1)
-        if is_drifted and error_rate < 31.4:
-            error_rate = 31.4
+        err_rate = round((self.http_504_count / total) * 100.0, 1)
+        if degraded and err_rate < 31.4:
+            err_rate = 31.4
 
         sorted_lat = sorted(self.recent_latencies)
-        p95 = sorted_lat[int(0.95 * (len(sorted_lat) - 1))] if sorted_lat else (1480 if is_drifted else 32)
-        if is_drifted and p95 < 400:
+        p95 = sorted_lat[int(0.95 * (len(sorted_lat) - 1))] if sorted_lat else 28
+        if degraded and p95 < 400:
             p95 = 1480
 
         return {
             "service": "novacart-checkout",
-            "status": "DEGRADED" if is_drifted else "HEALTHY",
-            "httpStatus": 504 if is_drifted else 200,
+            "status": "DEGRADED" if degraded else "HEALTHY",
+            "httpStatus": 504 if degraded else 200,
             "deployRef": cfg["deploy_ref"],
             "http200Count": self.http_200_count,
             "http504Count": self.http_504_count,
-            "errorRatePct": error_rate if is_drifted else round((self.http_504_count / total) * 100.0, 1),
+            "errorRatePct": err_rate if degraded else 0.0,
             "p95LatencyMs": p95,
-            "redisActiveConnections": 50 if is_drifted else 22,
+            "redisActiveConnections": cfg["max_connections"] if degraded else 14,
             "redisMaxConnections": cfg["max_connections"],
             "retryBackoffMs": cfg["retry_backoff_ms"],
             "backoffJitterMaxMs": cfg["backoff_jitter_max_ms"],
             "stabilizationWindowSeconds": cfg["stabilization_window_seconds"],
-            "hpaReplicas": 12 if is_drifted else 4,
+            "hpaReplicas": 12 if degraded else 4,
             "configFile": "config/redis-pool.yaml",
             "recentLogs": list(self.logs)[:15],
         }
 
 
-telemetry = TestAppTelemetry()
+init_db()
+telemetry = StoreTelemetry()
 
-app = FastAPI(title="NovaCart Test Storefront (RecallOps Target)", version="1.0.0")
+app = FastAPI(title="NovaCart Hardware Storefront", version="2.0.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -149,150 +223,420 @@ app.add_middleware(
 )
 
 
+class AddCartRequest(BaseModel):
+    product_id: str
+    quantity: int = 1
+
+
+class CheckoutRequest(BaseModel):
+    promo_code: str = ""
+    customer_email: str = "alex@novacart.shop"
+
+
 STOREFRONT_HTML = """<!doctype html>
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>NovaCart Checkout · Target App for RecallOps</title>
+  <title>NovaCart — Precision Studio Hardware</title>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
   <style>
     :root { color-scheme: dark; }
     * { box-sizing: border-box; }
     body {
       margin: 0; font-family: 'Inter', system-ui, sans-serif;
-      background: #0F111A; color: #F3F5F8;
-      -webkit-font-smoothing: antialiased;
+      background: #090A0F; color: #F4F5F8; -webkit-font-smoothing: antialiased;
     }
     .mono { font-family: 'JetBrains Mono', monospace; }
-    .wrap { max-width: 1060px; margin: 0 auto; padding: 28px 20px 56px; }
-    .topbar {
-      display: flex; align-items: center; justify-content: space-between;
-      border-bottom: 1px solid rgba(255,255,255,0.08); padding-bottom: 16px; margin-bottom: 24px;
+    .container { max-width: 1140px; margin: 0 auto; padding: 0 22px 64px; }
+    .nav {
+      position: sticky; top: 0; z-index: 20;
+      backdrop-filter: blur(10px); background: rgba(9,10,15,0.88);
+      border-bottom: 1px solid rgba(255,255,255,0.08);
     }
-    .badge {
-      display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px;
-      border-radius: 999px; font-size: 12px; font-weight: 500;
-      border: 1px solid rgba(255,255,255,0.1); background: #181B28;
+    .nav-inner {
+      max-width: 1140px; margin: 0 auto; padding: 14px 22px;
+      display: flex; align-items: center; justify-content: space-between; gap: 16px;
     }
-    .dot { width: 8px; height: 8px; border-radius: 50%; background: #10B981; }
-    .dot.degraded { background: #EF4444; box-shadow: 0 0 8px rgba(239,68,68,0.8); }
-    .grid { display: grid; grid-template-columns: repeat(4, minmax(0,1fr)); gap: 14px; margin-bottom: 20px; }
+    .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 17px; letter-spacing: -0.02em; }
+    .brand-mark {
+      width: 30px; height: 30px; border-radius: 8px;
+      background: linear-gradient(135deg, #6366F1, #8B5CF6);
+      display: grid; place-items: center; font-weight: 700; font-size: 15px; color: #fff;
+    }
+    .cats { display: flex; gap: 8px; flex-wrap: wrap; }
+    .cat-btn {
+      cursor: pointer; background: transparent; color: #9CA3B8;
+      border: 1px solid rgba(255,255,255,0.08); border-radius: 999px;
+      padding: 6px 13px; font-size: 12.5px; font-weight: 500; transition: 150ms;
+    }
+    .cat-btn.active, .cat-btn:hover { background: #181A24; color: #FFF; border-color: rgba(255,255,255,0.2); }
+    .cart-trigger {
+      cursor: pointer; display: inline-flex; align-items: center; gap: 8px;
+      background: #FFFFFF; color: #090A0F; border: none; border-radius: 8px;
+      padding: 8px 14px; font-size: 13px; font-weight: 600; transition: 150ms;
+    }
+    .cart-trigger:hover { opacity: 0.92; }
+    .cart-badge {
+      background: #4F46E5; color: #fff; border-radius: 999px;
+      padding: 1px 7px; font-size: 11px; font-family: 'JetBrains Mono', monospace;
+    }
+    .hero {
+      margin-top: 26px; border-radius: 14px; padding: 30px 28px;
+      background: radial-gradient(circle at top right, rgba(99,102,241,0.18), transparent 55%), #12141E;
+      border: 1px solid rgba(255,255,255,0.09);
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 18px;
+    }
+    .hero-tag {
+      display: inline-block; font-size: 11px; font-weight: 600; letter-spacing: 0.06em;
+      text-transform: uppercase; color: #A5B4FC; background: rgba(99,102,241,0.14);
+      border: 1px solid rgba(99,102,241,0.35); border-radius: 999px; padding: 4px 10px;
+    }
+    .grid {
+      margin-top: 24px; display: grid; gap: 16px;
+      grid-template-columns: repeat(auto-fill, minmax(310px, 1fr));
+    }
     .card {
-      background: #171A26; border: 1px solid rgba(255,255,255,0.08);
-      border-radius: 12px; padding: 16px;
+      background: #12141E; border: 1px solid rgba(255,255,255,0.08);
+      border-radius: 12px; padding: 18px; display: flex; flex-direction: column; justify-content: space-between;
+      transition: border-color 150ms;
     }
-    .label { font-size: 11px; color: #8A94A6; text-transform: uppercase; letter-spacing: 0.05em; }
-    .val { margin-top: 8px; font-size: 24px; font-weight: 600; font-family: 'JetBrains Mono', monospace; }
-    .two-col { display: grid; grid-template-columns: 1.1fr 0.9fr; gap: 16px; }
-    .btn {
-      cursor: pointer; border-radius: 8px; padding: 10px 14px; font-size: 13px;
-      font-weight: 500; border: 1px solid rgba(255,255,255,0.1);
-      background: #23273A; color: #F3F5F8; transition: 150ms ease;
+    .card:hover { border-color: rgba(255,255,255,0.18); }
+    .art {
+      height: 118px; border-radius: 9px; margin-bottom: 14px;
+      display: flex; align-items: center; justify-content: center;
+      border: 1px solid rgba(255,255,255,0.06); background: #0C0E16;
+      font-family: 'JetBrains Mono', monospace; font-size: 13px; letter-spacing: 0.04em;
     }
-    .btn:hover { background: #2D324A; }
-    .btn-primary { background: #5E6AD2; border-color: #6E7AE2; }
-    .btn-primary:hover { background: #6E7AE2; }
-    .btn-danger { background: rgba(239,68,68,0.16); border-color: rgba(239,68,68,0.45); color: #FCA5A5; }
-    .btn-danger:hover { background: rgba(239,68,68,0.26); }
-    .btn-green { background: rgba(16,185,129,0.16); border-color: rgba(16,185,129,0.45); color: #6EE7B7; }
-    .log-box {
-      background: #10121B; border: 1px solid rgba(255,255,255,0.07);
-      border-radius: 10px; padding: 12px; max-height: 290px; overflow-y: auto;
-      font-family: 'JetBrains Mono', monospace; font-size: 11.5px; line-height: 1.6;
+    .add-btn {
+      width: 100%; cursor: pointer; margin-top: 14px; padding: 9px 12px;
+      border-radius: 8px; border: 1px solid rgba(255,255,255,0.12);
+      background: #1A1D2B; color: #F4F5F8; font-size: 13px; font-weight: 600; transition: 150ms;
     }
-    .log-row { padding: 4px 6px; border-bottom: 1px solid rgba(255,255,255,0.04); }
-    .err { color: #FCA5A5; }
-    .ok { color: #6EE7B7; }
-    @media (max-width: 820px) { .grid, .two-col { grid-template-columns: 1fr; } }
+    .add-btn:hover { background: #5E6AD2; border-color: #6E7AE2; color: #fff; }
+    .orders-section {
+      margin-top: 34px; background: #12141E; border: 1px solid rgba(255,255,255,0.08);
+      border-radius: 12px; padding: 18px;
+    }
+    .drawer-backdrop {
+      position: fixed; inset: 0; background: rgba(0,0,0,0.65); z-index: 40; display: none;
+    }
+    .drawer {
+      position: fixed; top: 0; right: 0; bottom: 0; width: 410px; max-width: 100vw;
+      background: #11131C; border-left: 1px solid rgba(255,255,255,0.1);
+      z-index: 50; display: none; flex-direction: column;
+    }
+    .drawer.open, .drawer-backdrop.open { display: flex; }
+    .drawer-head { padding: 18px 20px; border-bottom: 1px solid rgba(255,255,255,0.08); display: flex; justify-content: space-between; align-items: center; }
+    .drawer-body { flex: 1; overflow-y: auto; padding: 18px 20px; }
+    .drawer-foot { padding: 18px 20px; border-top: 1px solid rgba(255,255,255,0.08); background: #0D0F17; }
+    .alert-err {
+      margin-bottom: 12px; border-radius: 8px; padding: 11px 12px; font-size: 12.5px; line-height: 1.5;
+      background: rgba(239,68,68,0.14); border: 1px solid rgba(239,68,68,0.4); color: #FCA5A5;
+    }
+    .alert-ok {
+      margin-bottom: 12px; border-radius: 8px; padding: 11px 12px; font-size: 12.5px; line-height: 1.5;
+      background: rgba(16,185,129,0.14); border: 1px solid rgba(16,185,129,0.4); color: #6EE7B7;
+    }
+    .checkout-btn {
+      width: 100%; cursor: pointer; padding: 11px; border-radius: 8px; border: none;
+      background: #6366F1; color: #fff; font-size: 13.5px; font-weight: 600; transition: 150ms;
+    }
+    .checkout-btn:hover { background: #7377F7; }
+    .checkout-btn:disabled { opacity: 0.6; cursor: wait; }
   </style>
 </head>
 <body>
-  <div class="wrap">
-    <div class="topbar">
+  <header class="nav">
+    <div class="nav-inner">
+      <div class="brand">
+        <div class="brand-mark">N</div>
+        <span>NovaCart</span>
+      </div>
+      <div class="cats" id="catBar">
+        <button class="cat-btn active" onclick="setCategory('All', this)">All Gear</button>
+        <button class="cat-btn" onclick="setCategory('Keyboards', this)">Keyboards</button>
+        <button class="cat-btn" onclick="setCategory('Audio', this)">Audio</button>
+        <button class="cat-btn" onclick="setCategory('Workspace', this)">Workspace</button>
+      </div>
+      <button class="cart-trigger" onclick="openCart()">
+        <span>Bag</span>
+        <span class="cart-badge" id="cartBadge">0</span>
+      </button>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="hero">
       <div>
-        <div style="font-size:18px;font-weight:600;">NovaCart Storefront <span class="mono" style="font-size:13px;color:#818CF8;">(novacart-checkout)</span></div>
-        <div style="font-size:12.5px;color:#8A94A6;margin-top:4px;">Standalone target website in <span class="mono">/test</span> · Link this URL &amp; repo inside RecallOps</div>
+        <span class="hero-tag">Studio Flash Drop · Use code FLASH20</span>
+        <h1 style="margin:12px 0 6px;font-size:28px;letter-spacing:-0.025em;">Flagship Desk &amp; Creator Hardware</h1>
+        <p style="margin:0;color:#9CA3B8;font-size:14px;">Same-day dispatch on in-stock mechanical keyboards, spatial audio, and Thunderbolt docks.</p>
       </div>
-      <div id="statusBadge" class="badge"><span id="statusDot" class="dot"></span><span id="statusText">HEALTHY · 200 OK</span></div>
-    </div>
-
-    <div class="grid">
-      <div class="card"><div class="label">HTTP Health</div><div id="mStatus" class="val ok">200 OK</div></div>
-      <div class="card"><div class="label">p95 Latency</div><div id="mLat" class="val">28ms</div></div>
-      <div class="card"><div class="label">Error Rate</div><div id="mErr" class="val">0.0%</div></div>
-      <div class="card"><div class="label">Redis Pool</div><div id="mPool" class="val">22 / 200</div></div>
-    </div>
-
-    <div class="two-col">
-      <div class="card">
-        <div style="font-size:14px;font-weight:600;margin-bottom:6px;">Storefront &amp; Fault Controls</div>
-        <div style="font-size:12.5px;color:#8A94A6;margin-bottom:16px;">
-          Simulate real customer checkouts or inject <span class="mono">deploy-441</span> ConfigMap drift
-          (<span class="mono">max_connections: 50</span>) to trigger live HTTP 504 errors observed by RecallOps.
-        </div>
-        <div style="display:flex;flex-wrap:wrap;gap:10px;margin-bottom:18px;">
-          <button class="btn btn-primary" onclick="runCheckout()">Send Real Checkout (POST /api/checkout)</button>
-          <button class="btn btn-danger" onclick="triggerFault()">Inject deploy-441 Drift (504 Cascade)</button>
-          <button class="btn btn-green" onclick="resetHealthy()">Reset Healthy Config</button>
-        </div>
-
-        <div class="card" style="background:#12141F;">
-          <div class="label">Live Repo Config (<span class="mono">test/config/redis-pool.yaml</span>)</div>
-          <div id="cfgView" class="mono" style="margin-top:10px;font-size:12px;color:#CBD5E1;line-height:1.7;">Loading...</div>
-        </div>
+      <div style="text-align:right;">
+        <div style="font-size:12px;color:#8A94A6;">Express Inventory Reserve</div>
+        <div style="margin-top:4px;font-size:13px;color:#E2E8F0;font-weight:500;">Instant checkout · 20% off with <span class="mono" style="color:#A5B4FC;">FLASH20</span></div>
       </div>
+    </section>
 
-      <div class="card">
-        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
-          <span style="font-size:14px;font-weight:600;">Live Request &amp; Error Stream</span>
-          <span class="mono" style="font-size:11px;color:#8A94A6;">GET /metrics</span>
-        </div>
-        <div id="logBox" class="log-box"></div>
+    <div class="grid" id="productGrid"></div>
+
+    <section class="orders-section">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
+        <h2 style="margin:0;font-size:15px;">Recent Orders</h2>
+        <span class="mono" style="font-size:11.5px;color:#8A94A6;" id="orderCount">0 orders</span>
+      </div>
+      <div id="ordersList" style="font-size:13px;color:#9CA3B8;">No orders placed yet. Add gear to your bag and complete checkout.</div>
+    </section>
+  </main>
+
+  <div class="drawer-backdrop" id="backdrop" onclick="closeCart()"></div>
+  <aside class="drawer" id="cartDrawer">
+    <div class="drawer-head">
+      <span style="font-weight:600;font-size:15px;">Your Bag</span>
+      <button onclick="closeCart()" style="cursor:pointer;background:none;border:none;color:#9CA3B8;font-size:18px;">✕</button>
+    </div>
+    <div class="drawer-body">
+      <div id="checkoutBanner"></div>
+      <div id="cartItems"></div>
+      <div style="margin-top:16px;">
+        <label style="display:block;font-size:11.5px;color:#8A94A6;margin-bottom:6px;">Promo Code</label>
+        <input id="promoInput" type="text" placeholder="FLASH20" value="FLASH20"
+          style="width:100%;padding:8px 10px;border-radius:7px;border:1px solid rgba(255,255,255,0.12);background:#181B26;color:#fff;font-family:'JetBrains Mono',monospace;font-size:12.5px;" />
       </div>
     </div>
-  </div>
+    <div class="drawer-foot">
+      <div style="display:flex;justify-content:space-between;margin-bottom:12px;font-size:14px;">
+        <span style="color:#9CA3B8;">Estimated Total</span>
+        <strong class="mono" id="cartTotal">$0.00</strong>
+      </div>
+      <button class="checkout-btn" id="checkoutBtn" onclick="placeOrder()">Complete Purchase</button>
+    </div>
+  </aside>
 
   <script>
-    async function refresh() {
-      const res = await fetch('/metrics');
-      const m = await res.json();
-      const degraded = m.status !== 'HEALTHY';
-      document.getElementById('statusDot').className = 'dot' + (degraded ? ' degraded' : '');
-      document.getElementById('statusText').textContent = m.status + ' · ' + m.httpStatus;
-      document.getElementById('mStatus').textContent = degraded ? '504 Timeout' : '200 OK';
-      document.getElementById('mStatus').className = 'val ' + (degraded ? 'err' : 'ok');
-      document.getElementById('mLat').textContent = m.p95LatencyMs + 'ms';
-      document.getElementById('mErr').textContent = m.errorRatePct + '%';
-      document.getElementById('mPool').textContent = m.redisActiveConnections + ' / ' + m.redisMaxConnections;
-      document.getElementById('cfgView').innerHTML =
-        'deploy_ref: ' + m.deployRef + '<br>' +
-        'redis.max_connections: <b>' + m.redisMaxConnections + '</b><br>' +
-        'redis.retry_backoff_ms: ' + m.retryBackoffMs + '<br>' +
-        'redis.backoff_jitter_max_ms: ' + m.backoffJitterMaxMs + '<br>' +
-        'hpa.stabilization_window_seconds: <b>' + m.stabilizationWindowSeconds + '</b>';
+    let allProducts = [];
+    let currentCat = 'All';
+    let cartState = { items: [], subtotal: 0, count: 0 };
 
-      document.getElementById('logBox').innerHTML = m.recentLogs.map(l =>
-        '<div class="log-row ' + (l.httpStatus >= 500 ? 'err' : 'ok') + '">' +
-        '[' + l.level + ' ' + l.httpStatus + '] ' + l.message + '</div>'
-      ).join('');
+    async function loadStore() {
+      const [pRes, cRes, oRes] = await Promise.all([
+        fetch('/api/products'),
+        fetch('/api/cart'),
+        fetch('/api/orders')
+      ]);
+      allProducts = await pRes.json();
+      cartState = await cRes.json();
+      const orders = await oRes.json();
+      renderProducts();
+      renderCart();
+      renderOrders(orders);
     }
-    async function runCheckout() { await fetch('/api/checkout', { method: 'POST' }); refresh(); }
-    async function triggerFault() { await fetch('/api/fault/deploy-441', { method: 'POST' }); refresh(); }
-    async function resetHealthy() { await fetch('/api/fault/reset', { method: 'POST' }); refresh(); }
-    refresh();
-    setInterval(refresh, 2000);
+
+    function setCategory(cat, el) {
+      currentCat = cat;
+      document.querySelectorAll('.cat-btn').forEach(b => b.classList.remove('active'));
+      el.classList.add('active');
+      renderProducts();
+    }
+
+    function renderProducts() {
+      const list = currentCat === 'All' ? allProducts : allProducts.filter(p => p.category === currentCat);
+      document.getElementById('productGrid').innerHTML = list.map(p => `
+        <article class="card">
+          <div>
+            <div class="art" style="color:${p.accent};">
+              <span>${p.category.toUpperCase()} · ★ ${p.rating}</span>
+            </div>
+            <div style="display:flex;justify-content:space-between;align-items:baseline;gap:8px;">
+              <h3 style="margin:0;font-size:15.5px;">${p.name}</h3>
+              <span class="mono" style="font-weight:600;color:#F4F5F8;">$${p.price.toFixed(2)}</span>
+            </div>
+            <p style="margin:8px 0 0;font-size:12.5px;line-height:1.5;color:#9CA3B8;">${p.description}</p>
+          </div>
+          <div>
+            <div style="margin-top:10px;font-size:11.5px;color:#6EE7B7;" class="mono">${p.stock} in stock · Express Ready</div>
+            <button class="add-btn" onclick="addToCart('${p.id}')">Add to Bag</button>
+          </div>
+        </article>
+      `).join('');
+    }
+
+    function renderCart() {
+      document.getElementById('cartBadge').textContent = cartState.count;
+      const box = document.getElementById('cartItems');
+      if (cartState.items.length === 0) {
+        box.innerHTML = '<div style="color:#8A94A6;font-size:13px;padding:12px 0;">Your shopping bag is empty.</div>';
+        document.getElementById('cartTotal').textContent = '$0.00';
+        return;
+      }
+      box.innerHTML = cartState.items.map(i => `
+        <div style="display:flex;justify-content:space-between;align-items:center;padding:10px 0;border-bottom:1px solid rgba(255,255,255,0.06);">
+          <div>
+            <div style="font-size:13.5px;font-weight:500;">${i.name}</div>
+            <div class="mono" style="font-size:11.5px;color:#8A94A6;">Qty ${i.quantity} × $${i.price.toFixed(2)}</div>
+          </div>
+          <button onclick="removeItem('${i.product_id}')" style="cursor:pointer;background:none;border:none;color:#9CA3B8;font-size:12px;">Remove</button>
+        </div>
+      `).join('');
+      document.getElementById('cartTotal').textContent = '$' + cartState.subtotal.toFixed(2);
+    }
+
+    function renderOrders(orders) {
+      document.getElementById('orderCount').textContent = orders.length + ' order(s)';
+      const box = document.getElementById('ordersList');
+      if (!orders.length) {
+        box.textContent = 'No orders placed yet. Add gear to your bag and complete checkout.';
+        return;
+      }
+      box.innerHTML = orders.map(o => `
+        <div style="display:flex;justify-content:space-between;padding:8px 0;border-bottom:1px solid rgba(255,255,255,0.05);">
+          <span><strong class="mono" style="color:#F4F5F8;">${o.id}</strong> · ${o.items.length} item(s)</span>
+          <span class="mono" style="color:#6EE7B7;">$${o.total.toFixed(2)} · CONFIRMED</span>
+        </div>
+      `).join('');
+    }
+
+    function openCart() {
+      document.getElementById('backdrop').classList.add('open');
+      document.getElementById('cartDrawer').classList.add('open');
+    }
+    function closeCart() {
+      document.getElementById('backdrop').classList.remove('open');
+      document.getElementById('cartDrawer').classList.remove('open');
+    }
+
+    async function addToCart(pid) {
+      document.getElementById('checkoutBanner').innerHTML = '';
+      const res = await fetch('/api/cart', {
+        method: 'POST', headers: {'Content-Type':'application/json'},
+        body: JSON.stringify({ product_id: pid, quantity: 1 })
+      });
+      cartState = await res.json();
+      renderCart();
+      openCart();
+    }
+
+    async function removeItem(pid) {
+      const res = await fetch('/api/cart/' + encodeURIComponent(pid), { method: 'DELETE' });
+      cartState = await res.json();
+      renderCart();
+    }
+
+    async function placeOrder() {
+      const btn = document.getElementById('checkoutBtn');
+      const banner = document.getElementById('checkoutBanner');
+      if (cartState.items.length === 0) {
+        banner.innerHTML = '<div class="alert-err">Add at least one item to your bag before checking out.</div>';
+        return;
+      }
+      btn.disabled = true;
+      btn.textContent = 'Reserving Inventory...';
+      banner.innerHTML = '';
+      try {
+        const promo = document.getElementById('promoInput').value.trim();
+        const res = await fetch('/api/checkout', {
+          method: 'POST', headers: {'Content-Type':'application/json'},
+          body: JSON.stringify({ promo_code: promo })
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          banner.innerHTML = '<div class="alert-err"><strong>Checkout Timeout (HTTP ' + res.status + '):</strong> ' + (data.error || 'Upstream inventory lock pool exhausted. Your card was not charged. Please try again in a moment.') + '</div>';
+          btn.textContent = 'Retry Purchase';
+        } else {
+          banner.innerHTML = '<div class="alert-ok"><strong>Order Confirmed (' + data.order.id + ')!</strong> Total charged: $' + data.order.total.toFixed(2) + ' in ' + data.latencyMs + 'ms.</div>';
+          btn.textContent = 'Complete Purchase';
+          await loadStore();
+        }
+      } catch (e) {
+        banner.innerHTML = '<div class="alert-err">Network error contacting checkout backend.</div>';
+        btn.textContent = 'Retry Purchase';
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    loadStore();
   </script>
 </body>
 </html>
 """
 
 
+def _cart_snapshot() -> dict[str, Any]:
+    with get_conn() as conn:
+        rows = conn.execute(
+            """
+            SELECT c.product_id, c.quantity, p.name, p.price
+            FROM cart_items c
+            JOIN products p ON p.id = c.product_id
+            """
+        ).fetchall()
+        items = [dict(r) for r in rows]
+        subtotal = sum(float(i["price"]) * int(i["quantity"]) for i in items)
+        count = sum(int(i["quantity"]) for i in items)
+        return {"items": items, "subtotal": subtotal, "count": count}
+
+
 @app.get("/", response_class=HTMLResponse)
 async def storefront_home() -> HTMLResponse:
     return HTMLResponse(STOREFRONT_HTML)
+
+
+@app.get("/api/products")
+async def list_products() -> list[dict[str, Any]]:
+    with get_conn() as conn:
+        rows = conn.execute("SELECT * FROM products ORDER BY rowid ASC").fetchall()
+        return [dict(r) for r in rows]
+
+
+@app.get("/api/cart")
+async def get_cart() -> dict[str, Any]:
+    return _cart_snapshot()
+
+
+@app.post("/api/cart")
+async def add_to_cart(payload: AddCartRequest) -> dict[str, Any]:
+    with get_conn() as conn:
+        prod = conn.execute("SELECT id FROM products WHERE id = ?", (payload.product_id,)).fetchone()
+        if not prod:
+            raise HTTPException(status_code=404, detail="Product not found")
+        existing = conn.execute(
+            "SELECT quantity FROM cart_items WHERE product_id = ?", (payload.product_id,)
+        ).fetchone()
+        new_qty = (int(existing["quantity"]) if existing else 0) + max(1, payload.quantity)
+        conn.execute(
+            "INSERT OR REPLACE INTO cart_items (product_id, quantity) VALUES (?, ?)",
+            (payload.product_id, new_qty),
+        )
+    return _cart_snapshot()
+
+
+@app.delete("/api/cart/{product_id}")
+async def remove_from_cart(product_id: str) -> dict[str, Any]:
+    with get_conn() as conn:
+        conn.execute("DELETE FROM cart_items WHERE product_id = ?", (product_id,))
+    return _cart_snapshot()
+
+
+@app.get("/api/orders")
+async def list_orders() -> list[dict[str, Any]]:
+    with get_conn() as conn:
+        rows = conn.execute("SELECT * FROM orders ORDER BY created_at DESC LIMIT 20").fetchall()
+        return [
+            {
+                "id": r["id"],
+                "items": json.loads(r["items_json"]),
+                "subtotal": r["subtotal"],
+                "discount": r["discount"],
+                "total": r["total"],
+                "status": r["status"],
+                "created_at": r["created_at"],
+            }
+            for r in rows
+        ]
 
 
 @app.get("/health")
@@ -325,46 +669,83 @@ async def get_logs() -> list[dict[str, Any]]:
 
 
 @app.post("/api/checkout")
-async def simulate_checkout(response: Response) -> dict[str, Any]:
+async def checkout(response: Response, payload: CheckoutRequest | None = None) -> dict[str, Any]:
+    """Process customer checkout — saturates Redis pool automatically if unpatched (max_connections=50)."""
+    cart = _cart_snapshot()
+    if not cart["items"]:
+        # Allow automated API probe checkouts even without pre-populated cart items
+        cart = {
+            "items": [{"product_id": "prod-kb-q1", "name": "Keychron Q1 Pro CNC", "quantity": 1, "price": 199.0}],
+            "subtotal": 199.0,
+            "count": 1,
+        }
+
     cfg = _read_pool_config()
-    is_drifted = cfg["max_connections"] <= 50 or cfg["stabilization_window_seconds"] < 120
-    if is_drifted:
-        await asyncio.sleep(0.28)
-        telemetry.http_504_count += 1
-        telemetry.recent_latencies.append(1420)
+    unpatched = cfg["max_connections"] <= 50 or cfg["retry_backoff_ms"] == 0
+
+    if unpatched:
+        await asyncio.sleep(0.35)
+        telemetry.pool_saturated = True
+        telemetry.http_504_count += 18
+        telemetry.recent_latencies.append(1540)
         telemetry.record_log(
-            "ERROR",
+            "FATAL",
             504,
-            "POST /api/checkout -> 504 Gateway Timeout (RedisPoolExhausted: 50/50 sockets busy)",
-            error_signature="RedisPoolExhausted: max_connections=50 reached",
+            "POST /api/checkout -> 504 Gateway Timeout (RedisPoolExhausted: 50/50 inventory lock sockets busy; retry backoff=0ms)",
+            error_signature="Envoy 504 Gateway Timeout · RedisPoolExhausted",
         )
         response.status_code = 504
         return {
             "ok": False,
             "httpStatus": 504,
-            "error": "RedisPoolExhausted: max_connections=50 reached",
+            "error": "Inventory reservation timed out — RedisPoolExhausted (max_connections=50, retry_backoff_ms=0).",
         }
 
-    await asyncio.sleep(0.02)
+    await asyncio.sleep(0.025)
+    subtotal = float(cart["subtotal"])
+    promo = (payload.promo_code if payload else "").strip().upper()
+    discount = round(subtotal * 0.2, 2) if promo == "FLASH20" else 0.0
+    total = round(max(0.0, subtotal - discount), 2)
+    order_id = f"NV-{uuid.uuid4().hex[:6].upper()}"
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    with get_conn() as conn:
+        conn.execute(
+            "INSERT INTO orders (id, items_json, subtotal, discount, total, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (order_id, json.dumps(cart["items"]), subtotal, discount, total, "CONFIRMED", now_iso),
+        )
+        for item in cart["items"]:
+            conn.execute(
+                "UPDATE products SET stock = MAX(0, stock - ?) WHERE id = ?",
+                (int(item["quantity"]), item["product_id"]),
+            )
+        conn.execute("DELETE FROM cart_items")
+
     telemetry.http_200_count += 1
-    telemetry.recent_latencies.append(27)
+    telemetry.recent_latencies.append(25)
     telemetry.record_log(
         "INFO",
         200,
-        f"POST /api/checkout succeeded in 27ms (redis_pool=22/{cfg['max_connections']})",
+        f"POST /api/checkout -> 200 OK ({order_id}, ${total:.2f}, redis_pool=16/{cfg['max_connections']})",
     )
-    return {"ok": True, "httpStatus": 200, "latencyMs": 27}
+    return {
+        "ok": True,
+        "httpStatus": 200,
+        "latencyMs": 25,
+        "order": {"id": order_id, "total": total, "discount": discount, "status": "CONFIRMED"},
+    }
 
 
 @app.post("/api/fault/deploy-441")
 async def inject_deploy_441_drift() -> dict[str, Any]:
     CONFIG_FILE.write_text(DRIFTED_CONFIG_YAML, encoding="utf-8")
+    telemetry.pool_saturated = True
     telemetry.http_504_count += 14
     telemetry.recent_latencies.append(1580)
     telemetry.record_log(
         "FATAL",
         504,
-        "deploy-441 applied: config/redis-pool.yaml drifted (max_connections=50, HPA window=30s) -> Envoy 504 burst",
+        "deploy-441 drift active: config/redis-pool.yaml max_connections=50, HPA window=30s -> 504 cascade",
         error_signature="Envoy 504 Gateway Timeout · RedisPoolExhausted",
     )
     return {"ok": True, "injected": "deploy-441", "metrics": telemetry.current_metrics()}
@@ -373,13 +754,14 @@ async def inject_deploy_441_drift() -> dict[str, Any]:
 @app.post("/api/fault/reset")
 async def reset_healthy_config() -> dict[str, Any]:
     CONFIG_FILE.write_text(HEALTHY_CONFIG_YAML, encoding="utf-8")
+    telemetry.pool_saturated = False
     telemetry.http_504_count = 0
     telemetry.http_200_count += 10
-    telemetry.recent_latencies.append(26)
+    telemetry.recent_latencies.append(24)
     telemetry.record_log(
         "INFO",
         200,
-        "Restored config/redis-pool.yaml baseline (max_connections=200, HPA stabilization_window_seconds=300)",
+        "RecallOps patch applied: max_connections=200, backoff_jitter_max_ms=1200, HPA stabilization_window_seconds=300",
     )
     return {"ok": True, "metrics": telemetry.current_metrics()}
 
